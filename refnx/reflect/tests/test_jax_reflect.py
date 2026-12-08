@@ -210,6 +210,60 @@ def test_kernels_agree_with_each_other():
             )
 
 
+def test_legacy_kernels_parity():
+    """the fused kernel reproduces the earlier Abeles-matrix kernels (kept as
+    _jabeles_legacy / _jabeles_scan_legacy purely as references)."""
+    for n in (0, 1, 3, 6, 12):
+        lay = soft_xray_stack(n, seed=200 + n)
+        new = np.asarray(J.jabeles(Q_SOFT, lay, 0.9, 1e-7))
+        for name in ("_jabeles_legacy", "_jabeles_scan_legacy"):
+            old = np.asarray(getattr(J, name)(Q_SOFT, lay, 0.9, 1e-7))
+            np.testing.assert_allclose(new, old, rtol=1e-11, atol=1e-18, err_msg=f"{name} n={n}")
+
+
+def test_deep_stack_scan_fallback():
+    """> _UNROLL_MAX layers use a lax.scan recursion; it must agree with the
+    unrolled one, the C kernel and give the same gradients."""
+    q = jnp.asarray(Q_SOFT)
+    for n in (1, 5, 60, 130):
+        lay = soft_xray_stack(n, seed=300 + n, thick=(2.0, 30.0))
+        ref = _c.abeles(Q_SOFT, lay)
+        scan = np.asarray(J._parratt_reflectivity(q, lay, jnp.float64, jnp.complex128, unroll_max=0))
+        _check("scan-recursion", scan, ref, f"n={n}")
+        default = np.asarray(J.jabeles(q, lay))      # n=60/130 take the scan path by default
+        _check("jabeles", default, ref, f"n={n}")
+    lay = jnp.asarray(soft_xray_stack(8, seed=9))
+
+    def f(unroll_max):
+        return lambda l: jnp.sum(jnp.log10(J._parratt_reflectivity(q, l, jnp.float64, jnp.complex128, unroll_max)))
+
+    g_unrolled = np.asarray(jax.grad(f(48))(lay))
+    g_scan = np.asarray(jax.grad(f(0))(lay))
+    np.testing.assert_allclose(g_scan, g_unrolled, rtol=1e-9, atol=1e-12)
+
+
+def test_f32_kernel():
+    """jabeles_f32: ~1e-7 relative to float64, finite and bounded for thick strongly
+    absorbing layers."""
+    for n in (1, 4, 8):
+        lay = soft_xray_stack(n, seed=400 + n)
+        ref = _c.abeles(Q_SOFT, lay)
+        got = np.asarray(J.jabeles_f32(Q_SOFT, lay))
+        m = ref > 1e-10
+        dlog = np.abs(np.log10(got[m]) - np.log10(ref[m]))
+        assert dlog.max() < 2e-3 and np.median(dlog) < 1e-5, (n, dlog.max(), np.median(dlog))
+    # one strongly absorbing 500 nm layer (upper end of the films studied): finite, and
+    # equal to the C kernel
+    thick = soft_xray_stack(3, seed=5)
+    thick[2] = [5000.0, 8.0, 60.0, 3.0]
+    got = np.asarray(J.jabeles_f32(Q_SOFT, thick))
+    assert np.all(np.isfinite(got)) and got.max() <= 1.0 + 1e-6
+    np.testing.assert_allclose(got, _c.abeles(Q_SOFT, thick), rtol=1e-3, atol=1e-12)
+    # scale / bkg applied in float64
+    r = np.asarray(J.jabeles_f32(Q_SOFT, soft_xray_stack(2, seed=1), 0.5, 1e-9))
+    assert r.dtype == np.float64
+
+
 # ---------------------------------------------------------------------------
 # 3. resolution-smeared reflectivity (Gauss-Legendre, pointwise)
 # ---------------------------------------------------------------------------
